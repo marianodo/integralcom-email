@@ -9,6 +9,7 @@ from datetime import datetime
 from threading import Timer
 from db import Database
 from bounces import fetch_bounces
+from email_wrapper import is_account_error
 from flask import Flask, jsonify
 from threading import Thread
 
@@ -43,8 +44,8 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 
 # Variables para monitoreo y watchdog
-LAST_SUCCESSFUL_RUN = datetime.now()
-WATCHDOG_TIMEOUT = 300  # 5 minutos sin actividad exitosa
+LAST_SUCCESSFUL_RUN = datetime.now()  # se actualiza tras cada mensaje y al final de cada ciclo
+WATCHDOG_TIMEOUT = 300  # 5 minutos sin avanzar
 MAX_CONSECUTIVE_ERRORS = 5
 
 # Variables de entorno
@@ -57,6 +58,9 @@ SLEEP = int(os.getenv("SLEEP", "10"))  # Cambiado a 10 segundos por defecto
 # Cada cuánto se buscan rebotes en las casillas de envío (0 = no buscar) y cuántos días hacia atrás
 BOUNCE_CHECK_INTERVAL = int(os.getenv("BOUNCE_CHECK_INTERVAL", "600"))
 BOUNCE_LOOKBACK_DAYS = int(os.getenv("BOUNCE_LOOKBACK_DAYS", "3"))
+# Si ninguna cuenta puede enviar (login rechazado, límite diario) se corta el ciclo y no se vuelve
+# a intentar hasta pasados estos segundos: reintentar cada mensaje solo prolonga el bloqueo de Gmail
+SEND_PAUSE = int(os.getenv("SEND_PAUSE", "1800"))
 
 
 def load_settings(file):
@@ -118,9 +122,14 @@ def signal_handler(sig, frame):
     logger.info("Señal de terminación recibida. Limpiando recursos...")
     sys.exit(0)
 
+class AccountsDown(Exception):
+    """Ninguna cuenta puede enviar, a ningún destinatario: hay que cortar el ciclo."""
+
+
 def send_message(accounts, email, message):
     """Intenta enviar un mensaje usando las cuentas disponibles.
-    Devuelve (Message-ID, None) si salió, o (None, motivo)."""
+    Devuelve (Message-ID, None) si salió, o (None, motivo). Si todas las cuentas fallaron
+    por la cuenta o el servidor, y no por el destinatario, lanza AccountsDown."""
     if not email or '@' not in email:
         logger.warning(f"Dirección de correo inválida: {email}")
         return None, "Dirección de correo inválida"
@@ -132,6 +141,7 @@ def send_message(accounts, email, message):
         return None, "No hay cuentas de correo configuradas"
 
     last_error = None
+    account_errors = 0  # cuentas que fallaron por la cuenta o el servidor, no por el destinatario
     for account in accounts:
         try:
             start_time = time.time()
@@ -144,8 +154,12 @@ def send_message(accounts, email, message):
         except Exception as e:
             logger.error(f"Error enviando a {email} usando {account}: {str(e)}", exc_info=True)
             last_error = f"{account.sender_email}: {e}"
+            if is_account_error(e):
+                account_errors += 1
 
     logger.warning(f"No se pudo enviar el mensaje a {email} usando ninguna cuenta")
+    if account_errors == len(accounts):
+        raise AccountsDown(last_error)
     return None, last_error or "No se pudo enviar desde ninguna cuenta"
 
 
@@ -162,7 +176,8 @@ def record_delivery(db, message_id, code_cli, alarm_at, email, estado,
 def process_message(db, accounts, message):
     """Envía un mensaje a cada email del cliente y guarda el resultado de cada uno.
     Devuelve (emails a los que salió, emails del cliente). Lo marca como enviado si
-    salió a alguno, o si el cliente no tiene emails."""
+    salió a alguno, o si el cliente no tiene emails. Si ninguna cuenta puede enviar,
+    los emails que faltan no se intentan (quedan con error) y se relanza AccountsDown."""
     message_id, content, code_cli, alarm_at = message
 
     logger.info(f"Procesando mensaje ID: {message_id} para cliente {code_cli}")
@@ -180,8 +195,16 @@ def process_message(db, accounts, message):
     logger.info(f"Encontrados {len(emails)} emails para el cliente {code_cli}")
 
     emails_sent = 0
+    down = None
     for email in emails:
-        reference, error = send_message(accounts, email, content)
+        if down:
+            record_delivery(db, message_id, code_cli, alarm_at, email, "error", f"Sin intentar: {down}")
+            continue
+        try:
+            reference, error = send_message(accounts, email, content)
+        except AccountsDown as e:
+            down = e
+            reference, error = None, str(e)
         if reference:
             emails_sent += 1
             record_delivery(db, message_id, code_cli, alarm_at, email, "enviado",
@@ -192,6 +215,8 @@ def process_message(db, accounts, message):
     # Marcar como enviado si al menos un email recibió el mensaje
     if emails_sent:
         db.mark_as_sent(message_id)
+    if down:
+        raise down
     return emails_sent, len(emails)
 
 
@@ -252,6 +277,7 @@ if __name__ == '__main__':
     # Variables para el bucle principal
     consecutive_errors = 0
     last_bounce_check = None
+    send_paused_until = 0  # time.monotonic() hasta el que no se envía porque ninguna cuenta podía
 
     logger.info(f"Iniciando bucle principal con intervalo de {SLEEP} segundos")
     while True:
@@ -264,19 +290,22 @@ if __name__ == '__main__':
             db = Database(DB_USER, DB_PASSWORD, DB_HOST, DB_PORT, DB_DATABASE)
             db.open()
 
-            # Limitar la cantidad de mensajes a procesar por ciclo
-            messages = db.get_unsent()  # Asumimos que get_unsent acepta un parámetro limit
-            
-            if not messages:
-                logger.info("No hay mensajes nuevos para enviar")
+            # Con los envíos pausados no se buscan mensajes; los rebotes se siguen leyendo
+            if time.monotonic() < send_paused_until:
+                messages = []
             else:
+                messages = db.get_unsent()
+                if not messages:
+                    logger.info("No hay mensajes nuevos para enviar")
+
+            if messages:
                 logger.info(f"Procesando {len(messages)} mensajes...")
                 
                 messages_processed = 0
                 messages_sent = 0
                 messages_failed = 0
 
-                for message in messages:
+                for position, message in enumerate(messages, start=1):
                     try:
                         message_id = message[0]
                         emails_sent, emails_total = process_message(db, accounts, message)
@@ -291,11 +320,21 @@ if __name__ == '__main__':
                             logger.warning(f"No se pudo enviar el mensaje {message_id} a ningún destinatario")
 
                         messages_processed += 1
-                        
+
+                    except AccountsDown as e:
+                        messages_failed += 1
+                        send_paused_until = time.monotonic() + SEND_PAUSE
+                        logger.error(f"Ninguna cuenta puede enviar ({e}). Se corta el ciclo con "
+                                     f"{len(messages) - position} mensajes "
+                                     f"sin intentar y se reintenta en {SEND_PAUSE / 60:g} minutos")
+                        break
                     except Exception as msg_error:
                         logger.error(f"Error procesando mensaje {message[0]}: {str(msg_error)}", exc_info=True)
                         messages_failed += 1
-                
+
+                    # El watchdog mide el avance por mensaje: un ciclo largo no es un servicio colgado
+                    LAST_SUCCESSFUL_RUN = datetime.now()
+
                 # Resumen de la ejecución
                 logger.info(f"Resumen: {messages_processed} procesados, {messages_sent} enviados, {messages_failed} fallidos")
 

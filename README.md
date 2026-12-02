@@ -10,6 +10,18 @@ El resultado de cada casilla queda en `mensaje_entrega` (el `CREATE TABLE` está
 - `error`: no se pudo enviar desde ninguna cuenta (el detalle tiene el motivo).
 - `rebotado`: volvió un rebote a la casilla de envío.
 
+## Si ninguna cuenta puede enviar
+
+Si un email falla en todas las cuentas por la cuenta o el servidor y no por el destinatario
+(login rechazado, límite diario de Gmail `5.4.5`, conexión cortada o caída), se corta el
+ciclo: los demás emails de ese mensaje quedan con `error` ("Sin intentar") y no se buscan
+mensajes nuevos durante `SEND_PAUSE` segundos (1800 por defecto). Después se reintenta con
+el mensaje pendiente más viejo. Reintentar todo el backlog en cada ciclo solo prolonga el
+bloqueo de Gmail.
+
+El watchdog reinicia el servicio si pasan 5 minutos sin terminar un mensaje (no un ciclo
+entero), así que un backlog largo no lo dispara.
+
 ## Rebotes
 
 Cada email sale con su propio Message-ID. Cada `BOUNCE_CHECK_INTERVAL` segundos se leen

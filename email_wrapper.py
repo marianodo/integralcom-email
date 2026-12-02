@@ -1,8 +1,28 @@
+import re
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import make_msgid
 
+# Sin timeout, un servidor SMTP colgado frenaría el ciclo hasta que el watchdog reinicie el servicio
+SMTP_TIMEOUT = 30
+
+
+def is_account_error(error):
+	"""True si el envío falló por la cuenta o el servidor y no por el destinatario: a
+	cualquier otra dirección fallaría igual (login rechazado, límite diario, conexión cortada)."""
+	if isinstance(error, (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected,
+	                      smtplib.SMTPConnectError, smtplib.SMTPSenderRefused)):
+		return True
+	if isinstance(error, smtplib.SMTPResponseException):
+		# 421: el servidor cierra la sesión. x.4.5: límite de envío de la cuenta; Gmail
+		# responde "550 5.4.5 Daily user sending limit exceeded" después del DATA.
+		text = error.smtp_error
+		if isinstance(text, bytes):
+			text = text.decode(errors='replace')
+		return error.smtp_code == 421 or re.search(r'^[45]\.4\.5\b', str(text), re.M) is not None
+	# El servidor no responde: no conecta, timeout, DNS, TLS
+	return isinstance(error, OSError) and not isinstance(error, smtplib.SMTPException)
 
 
 class EmailAccount(object):
@@ -30,7 +50,7 @@ class EmailAccount(object):
 			message.attach(MIMEText(content, 'plain'))
 
 			# Establecer conexión con el servidor SMTP
-			with smtplib.SMTP(self.server, self.port) as session:
+			with smtplib.SMTP(self.server, self.port, timeout=SMTP_TIMEOUT) as session:
 				session.ehlo()  # Identificación con el servidor SMTP
 				session.starttls()  # Iniciar la conexión segura
 				session.login(self.sender_email, self.passwd)  # Autenticarse
